@@ -378,6 +378,3 @@ TableGen 是 LLVM 后端里把"重复的指令/寄存器/匹配规则"抽象成�
 ---
 
 >  官方仓库`llvm/docs/TableGen/` 下有 `LangRef.rst`（语法全解）、`BackEnds.rst`、`ProgRef.rst`可供参考
-
-
-一句话总结一下
