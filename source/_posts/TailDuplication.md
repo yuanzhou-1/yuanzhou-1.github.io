@@ -154,7 +154,7 @@ EarlyTailDuplicate
 
 ### 4.2 什么时候会触发
 
-`TailDuplicator::tailDuplicateBlocks()` 会跳过入口块，遍历函数中的基本块，并在有变化时反复执行，直到不再变化。对每个块，判断流程大致是：
+`TailDuplicator::tailDuplicateBlocks()` 会跳过入口块，遍历函数中的基本块，并在有变化时反复执行，直到不再变化。后文把当前待复制的共享后继块称为 `TailBB`（Tail Basic Block），把它的前驱称为 `PredBB`。对每个块，判断流程大致是：
 
 ```text
 对每个块 TailBB:
@@ -233,6 +233,31 @@ Pred:
 - 能 fallthrough 的块没有这种跳转可删；
 - 复制它还可能打乱布局。
 
+```cpp
+if (!LayoutMode && TailBB.canFallThrough())
+  return false;
+```
+
+RISC-V 例子。TailBB 以 `j` 结尾，不能 fallthrough，可以考虑复制：
+
+```asm
+.Ltail:
+  addi    a0, a0, 1
+  j       .Ldone
+```
+
+TailBB 以条件分支结尾，不跳时自然落到布局后继 `.Lnext`，`canFallThrough()` 为真，正常模式下跳过：
+
+```asm
+.Ltail:
+  addi    a0, a0, 1
+  beqz    a0, .Lother
+.Lnext:
+  ...
+```
+
+这里只关心 TailBB 自己的出口；前驱 `PredBB` 的约束是另一条检查，见（7）。
+
 布局模式（`LayoutMode=true`）例外，因为此时块的最终顺序还没定，`canFallThrough()` 的结果不可靠。
 
 **（2）不能是单块自环**
@@ -247,6 +272,8 @@ if (TailBB.isSuccessor(&TailBB))
 **（3）大小不能超过阈值**
 
 统计时不数 PHI 和 meta 指令，bundle 按 bundle 大小算。
+
+ **meta 指令**是标记为 `MCID::Meta`、不产生可执行机器码的指令，例如 `DBG_VALUE`、`CFI_INSTRUCTION`、`KILL`、`IMPLICIT_DEF`、`EH_LABEL` 等；**bundle** 是 VLIW/GPU 后端把多条必须一起发射的指令打成的包（如 Hexagon），`getBundleSize()` 返回包内真实指令数，所以一个 4 条指令的 bundle 会按 4 计，而不是 1。
 
 | 情况 | 阈值 |
 | --- | --- |
@@ -366,6 +393,8 @@ Pred:
 寄存器分配前的非简单块要求**所有**前驱都满足条件才复制，否则不做；寄存器分配后可以只复制一部分前驱，保留 TailBB 给剩下的前驱。这样避免了复制到一半时 PHI 变得复杂。
 
 ### 4.4 布局驱动的尾复制
+
+所谓“布局驱动”，是指尾复制不是由一个独立 pass 在固定布局上做，而是在 `MachineBlockPlacement` 构造基本块顺序的过程中，根据“复制后能否让热路径 fallthrough”来决定是否复制、复制到哪些前驱。独立 pass 是布局已定后的局部改写；布局驱动则是布局和复制一起决定。
 
 `MachineBlockPlacement` 也持有 `TailDuplicator`，并以布局模式（`LayoutMode=true`）使用它：
 
@@ -509,6 +538,26 @@ llc -mtriple=riscv64 -mattr=+m -debug-only=tailduplication input.ll -o /dev/null
 这些选项大多是 hidden 的，但 `llc` 仍然可以解析。
 
 RISC-V 的 `RISCVInstrInfo::getTailDuplicateSize()` 在 `-O2` 返回 2，在 `-O3` 返回 `TailDupAggressiveThreshold`（通用 RISC-V 的默认值是 6）。这个值只影响布局驱动的尾复制；独立 pass 仍使用 `-tail-dup-size` 的默认值 2。
+
+复现第 5 节的例子，可以直接用测试文件：
+
+```bash
+llc -mtriple=riscv64 -mattr=+m -O2 \
+    llvm/test/CodeGen/RISCV/riscv-tail-dup-size.ll -o o2.s
+llc -mtriple=riscv64 -mattr=+m -O3 \
+    llvm/test/CodeGen/RISCV/riscv-tail-dup-size.ll -o o3.s
+
+diff -u o2.s o3.s
+grep -c "tail foo" o2.s   # O2: 1
+grep -c "tail foo" o3.s   # O3: 2
+```
+
+也可以用 `-tail-dup-placement-threshold` 强制阈值：
+
+```bash
+llc -mtriple=riscv64 -mattr=+m -O2 -tail-dup-placement-threshold=6 \
+    llvm/test/CodeGen/RISCV/riscv-tail-dup-size.ll -o - | grep -c "tail foo"
+```
 
 ## 七、注意事项
 
